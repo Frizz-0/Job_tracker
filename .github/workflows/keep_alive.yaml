@@ -1,0 +1,66 @@
+name: True Keep-Alive (Browser + DB Write)
+
+on:
+  schedule:
+    - cron: '0 7 * * *' # Runs daily at 07:00 UTC
+  workflow_dispatch:
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Playwright & Requests
+        run: |
+          pip install playwright requests huggingface_hub
+          playwright install chromium
+
+      - name: Render HF Spaces & Write to Supabase
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+        run: |
+          python -c "
+          import os, requests
+          from playwright.sync_api import sync_playwright
+          from huggingface_hub import HfApi
+
+          spaces = [
+              ('Frizz-0/YOUR-LEDGERVI-SPACE', 'https://frizz-0-your-ledgervi-space.hf.space'),
+              ('Frizz-0/YOUR-SKIN-SPACE', 'https://frizz-0-your-skin-space.hf.space'),
+          ]
+
+          api = HfApi(token=os.environ['HF_TOKEN'])
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page()
+              for repo_id, url in spaces:
+                  # Wake if already sleeping, then load full page as a real browser
+                  try:
+                      status = api.get_space_runtime(repo_id).stage
+                      if status in ('SLEEPING', 'PAUSED'):
+                          api.restart_space(repo_id)
+                  except Exception:
+                      pass
+                  page.goto(url, wait_until='networkidle', timeout=60000)
+                  page.wait_for_timeout(5000)
+              browser.close()
+
+          # Real DB write + cleanup on Supabase
+          headers = {
+              'apikey': os.environ['SUPABASE_KEY'],
+              'Authorization': f\"Bearer {os.environ['SUPABASE_KEY']}\",
+              'Content-Type': 'application/json',
+              'Prefer': 'return=representation'
+          }
+          base = f\"{os.environ['SUPABASE_URL']}/rest/v1/keep_alive\"
+          res = requests.post(base, headers=headers, json={})
+          if res.ok and res.json():
+              row_id = res.json()[0]['id']
+              requests.delete(f'{base}?id=eq.{row_id}', headers=headers)
+          "
