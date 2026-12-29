@@ -6,9 +6,10 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Optional
 
 import httpx
+import pandas as pd
 import yaml
 from groq import AsyncGroq
 from jobspy import scrape_jobs
@@ -25,13 +26,13 @@ DB_PATH = "jobs.db"
 GROQ_MODEL = "openai/gpt-oss-20b"
 MAX_SCORES_PER_RUN = 25
 ALERT_THRESHOLD = 75
+MIN_TARGET_SALARY_GBP = 38000  # Drops roles explicitly paying under £38k/yr; keeps £40k–£60k+ and unlisted
 
-# JobSpy search queries targeting UK & Remote CV / AI / Robotics roles
 JOBSPY_SEARCHES = [
     {"search_term": "Computer Vision Engineer", "location": "United Kingdom"},
     {"search_term": "Machine Learning Engineer", "location": "United Kingdom"},
     {"search_term": "AI Engineer", "location": "United Kingdom"},
-    {"search_term": "Robotics Perception Engineer", "location": "United Kingdom"},
+    {"search_term": "Applied AI Engineer", "location": "United Kingdom"},
 ]
 
 
@@ -49,12 +50,18 @@ class JobPosting(BaseModel):
     location: str
     url: str
     description: str
+    posted_at: Optional[str] = None
+    salary_min: Optional[int] = None
+    salary_max: Optional[int] = None
+    salary_text: str = ""
     visa_status: Literal["SPONSORED", "PSW_ONLY", "BLOCKED"] = "PSW_ONLY"
 
 
 class JobEvaluation(BaseModel):
     score: int
     region: Literal["UK", "EU", "US", "Remote", "Global/Other"]
+    salary_min_gbp: Optional[int] = None
+    salary_max_gbp: Optional[int] = None
     match_summary: str
     matched_skills: list[str]
     missing_gaps: list[str]
@@ -62,7 +69,7 @@ class JobEvaluation(BaseModel):
 
 
 FALLBACK_CV = """
-Bharath Reddy Mohan — Belfast, UK (Open to UK hybrid/relocation & Global/Remote).
+Bharath Reddy Mohan — Belfast, UK (Open to UK hybrid/relocation & UK Remote).
 Education: MSc Artificial Intelligence, Ulster University (Jan 2026 – May 2027).
 Experience: 6 years technical experience (production pipelines, Python automation, team leadership, synthetic datasets, simulation environments).
 Stack: Python 3.12, PyTorch, NumPy, Scikit-learn, OpenCV, ONNX/WASM edge inference, Grad-CAM XAI, LangGraph, LangChain, ChromaDB, FastAPI, Docker, PostgreSQL, Supabase, AWS (EC2, Lambda, DynamoDB, RDS), Azure.
@@ -74,15 +81,12 @@ def load_candidate_cv() -> str:
     if Path("cv.txt").exists():
         text = Path("cv.txt").read_text(encoding="utf-8").strip()
         if text:
-            print("Loaded candidate CV from cv.txt")
             return text[:4500]
     if Path("cv.pdf").exists() and PdfReader is not None:
         reader = PdfReader("cv.pdf")
         text = "\n".join(p.extract_text() or "" for p in reader.pages).strip()
         if text:
-            print("Loaded candidate CV from cv.pdf")
             return text[:4500]
-    print("Using built-in candidate CV profile.")
     return FALLBACK_CV
 
 
@@ -98,6 +102,10 @@ def init_db(db_path: str = DB_PATH) -> tuple[sqlite3.Connection, bool]:
             location TEXT DEFAULT 'Unknown',
             region TEXT DEFAULT 'UK',
             visa_status TEXT DEFAULT 'PSW_ONLY',
+            posted_at TEXT DEFAULT '',
+            salary_min INTEGER,
+            salary_max INTEGER,
+            salary_text TEXT DEFAULT '',
             score INTEGER,
             uk_ok INTEGER DEFAULT 1,
             match_summary TEXT DEFAULT '',
@@ -115,6 +123,10 @@ def init_db(db_path: str = DB_PATH) -> tuple[sqlite3.Connection, bool]:
         "location": "TEXT DEFAULT 'Unknown'",
         "region": "TEXT DEFAULT 'UK'",
         "visa_status": "TEXT DEFAULT 'PSW_ONLY'",
+        "posted_at": "TEXT DEFAULT ''",
+        "salary_min": "INTEGER",
+        "salary_max": "INTEGER",
+        "salary_text": "TEXT DEFAULT ''",
         "match_summary": "TEXT DEFAULT ''",
         "matched_skills": "TEXT DEFAULT '[]'",
         "missing_gaps": "TEXT DEFAULT '[]'",
@@ -128,15 +140,17 @@ def init_db(db_path: str = DB_PATH) -> tuple[sqlite3.Connection, bool]:
     return conn, is_first_run
 
 
-# --- Deterministic Filters ---
+# --- Deterministic Filters (Mid-Level Focus: Excludes Senior / Lead / Staff / Principal) ---
 TITLE_INCLUDE = re.compile(
     r"(computer vision|vision|machine learning|ml\b|ai\b|artificial intelligence|deep learning|"
-    r"perception|imaging|robotics|multimodal|vlm|research engineer|applied scientist|3d|simulation)",
+    r"perception|imaging|robotics|multimodal|vlm|research engineer|applied scientist|forward deployed|simulation)",
     re.IGNORECASE,
 )
 TITLE_EXCLUDE = re.compile(
-    r"(director|vp\b|vice president|head of|intern\b|recruiter|sales|account|legal|clinical specialist|"
-    r"people partner|designer|product manager|marketing|staff\b|principal\b|tech lead|manager)",
+    r"(\bsenior\b|\bsr\.?\b|\blead\b|\bfounding\b|\bstaff\b|\bprincipal\b|\btech lead\b|"
+    r"\bdirector\b|\bvp\b|\bvice president\b|\bhead of\b|\bmanager\b|\bintern\b|"
+    r"\brecruiter\b|\bsales\b|\baccount\b|\blegal\b|\bclinical specialist\b|"
+    r"\bpeople partner\b|\bdesigner\b|\bproduct manager\b|\bmarketing\b)",
     re.IGNORECASE,
 )
 
@@ -149,6 +163,11 @@ US_LOC_RE = re.compile(
 UK_LOC_RE = re.compile(
     r"\b(united kingdom|uk\b|u\.k\.|london|belfast|cambridge|oxford|edinburgh|manchester|"
     r"bristol|england|scotland|wales|northern ireland)\b",
+    re.IGNORECASE,
+)
+
+GBP_SALARY_RE = re.compile(
+    r"£\s*(\d{2,3})(?:,(\d{3})|k)\s*(?:[-–to]+\s*£?\s*(\d{2,3})(?:,(\d{3})|k))?",
     re.IGNORECASE,
 )
 
@@ -168,7 +187,66 @@ def normalize_region(location: str, llm_region: str) -> str:
     return llm_region
 
 
-# --- Ingestion 1: python-jobspy (LinkedIn / Indeed / Glassdoor) ---
+def parse_gbp_salary_from_text(text: str) -> tuple[Optional[int], Optional[int], str]:
+    match = GBP_SALARY_RE.search(text or "")
+    if not match:
+        return None, None, ""
+    low_base, low_thou, high_base, high_thou = match.groups()
+    s_min = int(low_base) * 1000 + (int(low_thou) if low_thou else 0)
+    s_max = (int(high_base) * 1000 + (int(high_thou) if high_thou else 0)) if high_base else s_min
+    if s_min < 15000 or s_min > 300000:
+        return None, None, ""
+    label = f"£{s_min // 1000}k–£{s_max // 1000}k" if s_max > s_min else f"£{s_min // 1000}k"
+    return s_min, s_max, label
+
+
+def format_salary_label(s_min: Optional[int], s_max: Optional[int]) -> str:
+    if not s_min and not s_max:
+        return ""
+    lo = s_min or s_max
+    hi = s_max or s_min
+    return f"£{lo // 1000}k–£{hi // 1000}k" if hi > lo else f"£{lo // 1000}k"
+
+
+def parse_iso_timestamp(raw_val) -> str:
+    if raw_val is None or str(raw_val).lower() in ("", "nan", "none", "nat"):
+        return ""
+    if isinstance(raw_val, (int, float)):
+        # Lever uses epoch milliseconds
+        ts = raw_val / 1000.0 if raw_val > 1e11 else float(raw_val)
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+    text = str(raw_val).strip()
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.isoformat()
+    except ValueError:
+        return text
+
+
+def format_relative_age(iso_str: str, fallback_created_at: str = "") -> tuple[str, bool]:
+    """Returns (human_label like '4h ago', is_fresh_under_24h)."""
+    target = iso_str or fallback_created_at
+    if not target:
+        return "Recently", False
+    try:
+        dt = datetime.fromisoformat(target.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = datetime.now(timezone.utc) - dt
+        hours = max(0.0, delta.total_seconds() / 3600.0)
+        if hours < 1:
+            return f"{max(1, int(delta.total_seconds() // 60))}m ago", True
+        if hours < 24:
+            return f"{int(hours)}h ago", True
+        days = int(hours // 24)
+        return f"{days}d ago", False
+    except Exception:
+        return target[:10], False
+
+
+# --- Ingestion 1: python-jobspy ---
 def fetch_jobspy_jobs() -> list[JobPosting]:
     collected: list[JobPosting] = []
     seen_urls: set[str] = set()
@@ -204,6 +282,25 @@ def fetch_jobspy_jobs() -> list[JobPosting]:
                 if desc.lower() == "nan":
                     desc = ""
 
+                # Structured salary extraction (annualized if valid)
+                s_min, s_max, s_text = None, None, ""
+                raw_min = row.get("min_amount")
+                raw_max = row.get("max_amount")
+                interval = str(row.get("interval") or "").lower()
+                currency = str(row.get("currency") or "GBP").upper()
+                if currency == "GBP" and pd.notna(raw_min):
+                    val_min = float(raw_min)
+                    val_max = float(raw_max) if pd.notna(raw_max) else val_min
+                    if interval == "yearly" or val_min >= 18000:
+                        s_min, s_max = int(val_min), int(val_max)
+                    elif interval == "daily" and 150 <= val_min <= 1500:
+                        s_min, s_max = int(val_min * 220), int(val_max * 220)
+                    s_text = format_salary_label(s_min, s_max)
+
+                if not s_text:
+                    s_min, s_max, s_text = parse_gbp_salary_from_text(f"{title}\n{desc}")
+
+                posted_at = parse_iso_timestamp(row.get("date_posted"))
                 site = str(row.get("site") or "jobspy").lower()
                 uid = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
 
@@ -215,25 +312,30 @@ def fetch_jobspy_jobs() -> list[JobPosting]:
                     location=raw_loc,
                     url=url,
                     description=desc[:3200],
+                    posted_at=posted_at,
+                    salary_min=s_min,
+                    salary_max=s_max,
+                    salary_text=s_text,
                 ))
         except Exception as e:
             print(f"[WARN] JobSpy query '{query['search_term']}' failed: {e}")
 
-    print(f"[JOBSPY] Fetched {len(collected)} unique listings across LinkedIn/Indeed/Glassdoor.")
+    print(f"[JOBSPY] Fetched {len(collected)} unique listings.")
     return collected
 
 
-# --- Ingestion 2: Direct ATS JSON Feeds (Greenhouse / Lever / Ashby / Workable) ---
+# --- Ingestion 2: Direct ATS JSON Feeds ---
 async def fetch_company_jobs(client: httpx.AsyncClient, target: CompanyTarget) -> list[JobPosting]:
     jobs: list[JobPosting] = []
     try:
         if target.ats == "greenhouse":
             r = await client.get(f"https://boards-api.greenhouse.io/v1/boards/{target.slug}/jobs?content=true")
             if r.status_code == 404:
-                print(f"[SKIP] {target.name}: '{target.slug}' not on Greenhouse")
                 return []
             r.raise_for_status()
             for item in r.json().get("jobs", []):
+                desc = item.get("content", "")[:3200]
+                s_min, s_max, s_text = parse_gbp_salary_from_text(desc)
                 jobs.append(JobPosting(
                     id=f"gh_{item['id']}",
                     source="greenhouse",
@@ -241,16 +343,26 @@ async def fetch_company_jobs(client: httpx.AsyncClient, target: CompanyTarget) -
                     title=item["title"],
                     location=item.get("location", {}).get("name", "Unknown"),
                     url=item["absolute_url"],
-                    description=item.get("content", "")[:3200],
+                    description=desc,
+                    posted_at=parse_iso_timestamp(item.get("first_published") or item.get("updated_at")),
+                    salary_min=s_min,
+                    salary_max=s_max,
+                    salary_text=s_text,
                 ))
 
         elif target.ats == "lever":
             r = await client.get(f"https://api.lever.co/v0/postings/{target.slug}?mode=json")
             if r.status_code == 404:
-                print(f"[SKIP] {target.name}: '{target.slug}' not on Lever")
                 return []
             r.raise_for_status()
             for item in r.json():
+                desc = item.get("descriptionPlain", "")[:3200]
+                sal = item.get("salaryRange") or {}
+                s_min = int(sal["min"]) if sal.get("currency") == "GBP" and sal.get("min") else None
+                s_max = int(sal["max"]) if sal.get("currency") == "GBP" and sal.get("max") else s_min
+                s_text = format_salary_label(s_min, s_max)
+                if not s_text:
+                    s_min, s_max, s_text = parse_gbp_salary_from_text(desc)
                 jobs.append(JobPosting(
                     id=f"lv_{item['id']}",
                     source="lever",
@@ -258,16 +370,28 @@ async def fetch_company_jobs(client: httpx.AsyncClient, target: CompanyTarget) -
                     title=item["text"],
                     location=item.get("categories", {}).get("location", "Unknown"),
                     url=item["hostedUrl"],
-                    description=item.get("descriptionPlain", "")[:3200],
+                    description=desc,
+                    posted_at=parse_iso_timestamp(item.get("createdAt")),
+                    salary_min=s_min,
+                    salary_max=s_max,
+                    salary_text=s_text,
                 ))
 
         elif target.ats == "ashby":
-            r = await client.get(f"https://api.ashbyhq.com/posting-api/job-board/{target.slug}")
+            r = await client.get(
+                f"https://api.ashbyhq.com/posting-api/job-board/{target.slug}?includeCompensation=true",
+                headers={"User-Agent": "Mozilla/5.0 (JobTracker/1.0)"},
+            )
             if r.status_code == 404:
-                print(f"[SKIP] {target.name}: '{target.slug}' not on Ashby")
                 return []
             r.raise_for_status()
             for item in r.json().get("jobs", []):
+                if item.get("isListed") is False:
+                    continue
+                desc = item.get("descriptionPlain", "")[:3200]
+                s_min, s_max, s_text = parse_gbp_salary_from_text(
+                    f"{json.dumps(item.get('compensation', {}))}\n{desc}"
+                )
                 jobs.append(JobPosting(
                     id=f"ab_{item['id']}",
                     source="ashby",
@@ -275,13 +399,16 @@ async def fetch_company_jobs(client: httpx.AsyncClient, target: CompanyTarget) -
                     title=item["title"],
                     location=item.get("location", "Unknown"),
                     url=item["jobUrl"],
-                    description=item.get("descriptionPlain", "")[:3200],
+                    description=desc,
+                    posted_at=parse_iso_timestamp(item.get("publishedAt")),
+                    salary_min=s_min,
+                    salary_max=s_max,
+                    salary_text=s_text,
                 ))
 
         elif target.ats == "workable":
             r = await client.get(f"https://apply.workable.com/api/v1/widget/accounts/{target.slug}")
             if r.status_code == 404:
-                print(f"[SKIP] {target.name}: '{target.slug}' not on Workable")
                 return []
             r.raise_for_status()
             for item in r.json().get("jobs", []):
@@ -294,6 +421,7 @@ async def fetch_company_jobs(client: httpx.AsyncClient, target: CompanyTarget) -
                     location=loc,
                     url=item["url"],
                     description=f"{item.get('department', '')} | {loc} | {item.get('employment_type', '')}",
+                    posted_at=parse_iso_timestamp(item.get("published_on")),
                 ))
     except Exception as e:
         print(f"[WARN] Failed fetching {target.name} ({target.ats}): {e}")
@@ -313,16 +441,25 @@ def needs_scoring(conn: sqlite3.Connection, job_id: str) -> bool:
 def save_job_eval(conn: sqlite3.Connection, job: JobPosting, eval_res: JobEvaluation):
     true_region = normalize_region(job.location, eval_res.region)
     uk_ok = 1 if true_region in ("UK", "Remote") else 0
+    s_min = job.salary_min or eval_res.salary_min_gbp
+    s_max = job.salary_max or eval_res.salary_max_gbp
+    s_text = job.salary_text or format_salary_label(s_min, s_max)
+
     conn.execute("""
         INSERT INTO seen_jobs (
-            job_id, source, company, title, location, region, visa_status, score, uk_ok,
-            match_summary, matched_skills, missing_gaps, red_flags, is_active, url
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            job_id, source, company, title, location, region, visa_status,
+            posted_at, salary_min, salary_max, salary_text,
+            score, uk_ok, match_summary, matched_skills, missing_gaps, red_flags, is_active, url
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
         ON CONFLICT(job_id) DO UPDATE SET
             source=excluded.source,
             location=excluded.location,
             region=excluded.region,
             visa_status=excluded.visa_status,
+            posted_at=COALESCE(NULLIF(excluded.posted_at, ''), seen_jobs.posted_at),
+            salary_min=COALESCE(excluded.salary_min, seen_jobs.salary_min),
+            salary_max=COALESCE(excluded.salary_max, seen_jobs.salary_max),
+            salary_text=COALESCE(NULLIF(excluded.salary_text, ''), seen_jobs.salary_text),
             score=excluded.score,
             uk_ok=excluded.uk_ok,
             match_summary=excluded.match_summary,
@@ -333,7 +470,8 @@ def save_job_eval(conn: sqlite3.Connection, job: JobPosting, eval_res: JobEvalua
             url=excluded.url
     """, (
         job.id, job.source, job.company, job.title, job.location, true_region,
-        job.visa_status, eval_res.score, uk_ok, eval_res.match_summary,
+        job.visa_status, job.posted_at or "", s_min, s_max, s_text,
+        eval_res.score, uk_ok, eval_res.match_summary,
         json.dumps(eval_res.matched_skills),
         json.dumps(eval_res.missing_gaps),
         json.dumps(eval_res.red_flags),
@@ -345,34 +483,31 @@ def save_job_eval(conn: sqlite3.Connection, job: JobPosting, eval_res: JobEvalua
 def mark_filtered_out(conn: sqlite3.Connection, job: JobPosting, reason: str = ""):
     conn.execute("""
         INSERT OR IGNORE INTO seen_jobs (
-            job_id, source, company, title, location, visa_status, score, match_summary, is_active, url
+            job_id, source, company, title, location, visa_status, posted_at, score, match_summary, is_active, url
         )
-        VALUES (?, ?, ?, ?, ?, ?, 0, ?, 1, ?)
-    """, (job.id, job.source, job.company, job.title, job.location, job.visa_status, reason, job.url))
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, 1, ?)
+    """, (job.id, job.source, job.company, job.title, job.location, job.visa_status, job.posted_at or "", reason, job.url))
     conn.commit()
 
 
 # --- Groq CV Scoring ---
 async def score_job(groq_client: AsyncGroq, cv_text: str, job: JobPosting) -> JobEvaluation:
     prompt = f"""
-Audit how well this candidate's CV fits the job posting. Give a +7 priority boost for UK or UK-friendly Remote roles (candidate is based in Belfast, UK).
-If the role explicitly requires UK Security Clearance (SC/DV) or sole British citizenship, set score to 0.
+Audit how well this candidate's CV fits a mid-level / early-career UK AI role (target £40,000–£60,000+ GBP).
+Give a +7 boost for UK or UK-friendly Remote roles (candidate is in Belfast, UK).
+If the role requires Senior/Staff/Principal 5+ YoE or UK Security Clearance (SC/DV), set score to 0.
 
 Return ONLY valid JSON matching:
 {{
   "score": int (0-100),
   "region": "UK" | "EU" | "US" | "Remote" | "Global/Other",
+  "salary_min_gbp": int or null (annual GBP if mentioned in JD, else null),
+  "salary_max_gbp": int or null (annual GBP if mentioned in JD, else null),
   "match_summary": "1-2 concise sentences citing specific CV projects/experience vs JD requirements",
   "matched_skills": ["3 to 5 specific matching skills/projects from the candidate's CV"],
   "missing_gaps": ["1 to 3 missing skills/requirements from JD, or empty list"],
-  "red_flags": ["e.g. 'PhD required', '8+ YoE', 'Sponsorship unavailable', or empty list"]
+  "red_flags": ["e.g. 'PhD required', 'Under £40k', 'Sponsorship unavailable', or empty list"]
 }}
-
-Scoring rubric:
-- 85-100: Direct match for Computer Vision, Medical Imaging, Robotics Perception, 3D/Simulation AI, or Applied VLM/Agentic Engineer matching PyTorch/OpenCV/3D/FastAPI stack (+7 boost if UK/Remote).
-- 75-84: Strong Junior/Mid ML or AI Engineer role where MSc AI + 6 yrs technical engineering background transfers well.
-- 50-74: Partial fit (adjacent role or missing key stack requirements).
-- <50: Unrelated domain, clearance-locked, or hard senior/PhD barrier.
 
 Candidate CV:
 {cv_text}
@@ -397,11 +532,7 @@ Description:
 
 # --- Telegram Bot Push Notification ---
 def _escape_html(text: str) -> str:
-    return (
-        text.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-    )
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 async def send_telegram_alert(
@@ -412,7 +543,6 @@ async def send_telegram_alert(
     eval_res: JobEvaluation,
 ):
     if not bot_token or not chat_id:
-        print("[WARN] TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set — skipping Telegram push.")
         return
 
     true_region = normalize_region(job.location, eval_res.region)
@@ -421,6 +551,13 @@ async def send_telegram_alert(
         if job.visa_status == "SPONSORED"
         else "🟡 <b>PSW / GRADUATE VISA ONLY</b>"
     )
+    age_label, _ = format_relative_age(job.posted_at or "")
+    s_text = job.salary_text or format_salary_label(
+        job.salary_min or eval_res.salary_min_gbp,
+        job.salary_max or eval_res.salary_max_gbp,
+    )
+    salary_line = f" · 💷 <b>{_escape_html(s_text)}</b>" if s_text else ""
+
     skills = _escape_html(", ".join(eval_res.matched_skills[:4]) or "Core AI/CV Stack")
     gaps = _escape_html(", ".join(eval_res.missing_gaps[:2]) or "None")
     flags = _escape_html(", ".join(eval_res.red_flags) or "None")
@@ -433,7 +570,8 @@ async def send_telegram_alert(
     text = (
         f"{visa_badge}\n"
         f"🎯 <b>[{eval_res.score}/100] {company} — {title}</b>\n"
-        f"📍 <code>{location}</code> ({true_region}) · 🔎 <i>{source}</i>\n\n"
+        f"📍 <code>{location}</code> ({true_region}){salary_line}\n"
+        f"🕒 Posted <b>{_escape_html(age_label)}</b> · 🔎 <i>{source}</i>\n\n"
         f"✅ <b>Matched:</b> {skills}\n"
         f"💡 {summary}\n"
         f"△ <b>Gaps:</b> {gaps} | ⚠️ <b>Flags:</b> {flags}\n\n"
@@ -441,7 +579,7 @@ async def send_telegram_alert(
     )
 
     api_url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    resp = await client.post(
+    await client.post(
         api_url,
         json={
             "chat_id": chat_id,
@@ -450,21 +588,19 @@ async def send_telegram_alert(
             "disable_web_page_preview": True,
         },
     )
-    if resp.status_code != 200:
-        print(f"[TELEGRAM ERROR] HTTP {resp.status_code}: {resp.text}")
-    else:
-        print(f"[TELEGRAM SENT] [{job.visa_status}] [{eval_res.score}] {job.company} — {job.title}")
     await asyncio.sleep(0.6)
 
 
 # --- Separated Markdown & Dashboard JSON Exports ---
 def export_markdown(conn: sqlite3.Connection, md_path: str = "JOBS.md"):
     rows = conn.execute("""
-        SELECT visa_status, score, region, source, company, title, location, url, created_at
+        SELECT visa_status, score, region, source, company, title, location,
+               posted_at, salary_text, url, created_at
         FROM seen_jobs
         WHERE score >= 65 AND is_active = 1
-        ORDER BY score DESC, created_at DESC
-    """).fetchall()
+          AND (salary_max IS NULL OR salary_max >= ?)
+        ORDER BY score DESC, COALESCE(NULLIF(posted_at, ''), created_at) DESC
+    """, (MIN_TARGET_SALARY_GBP,)).fetchall()
 
     sponsored_rows = [r for r in rows if r[0] == "SPONSORED"]
     psw_rows = [r for r in rows if r[0] != "SPONSORED"]
@@ -474,22 +610,24 @@ def export_markdown(conn: sqlite3.Connection, md_path: str = "JOBS.md"):
         "# CV & AI Engineering Job Radar",
         f"*Last updated: {now} | Sponsored: {len(sponsored_rows)} | PSW/Grad Visa: {len(psw_rows)} (Score ≥ 65)*\n",
         "## 🟢 Priority 1: UKVI A-Rated Skilled Worker Sponsors",
-        "| Score | Region | Source | Company | Role | Location | First Seen |",
-        "| :---: | :---: | :---: | :--- | :--- | :--- | :--- |",
+        "| Score | Posted | Salary | Region | Company | Role | Location |",
+        "| :---: | :---: | :---: | :---: | :--- | :--- | :--- |",
     ]
-    for _, score, region, source, company, title, loc, url, created_at in sponsored_rows:
+    for _, score, region, _, company, title, loc, posted_at, sal, url, created_at in sponsored_rows:
+        age, _ = format_relative_age(posted_at or "", created_at or "")
         lines.append(
-            f"| **{score}** | `{region}` | `{source}` | {company} | [{title}]({url}) | {loc} | {created_at[:10]} |"
+            f"| **{score}** | {age} | {sal or 'Unlisted'} | `{region}` | {company} | [{title}]({url}) | {loc} |"
         )
 
     lines.extend([
         "\n## 🟡 Priority 2: PSW / Graduate Route Eligible (Non-Register)",
-        "| Score | Region | Source | Company | Role | Location | First Seen |",
-        "| :---: | :---: | :---: | :--- | :--- | :--- | :--- |",
+        "| Score | Posted | Salary | Region | Company | Role | Location |",
+        "| :---: | :---: | :---: | :---: | :--- | :--- | :--- |",
     ])
-    for _, score, region, source, company, title, loc, url, created_at in psw_rows:
+    for _, score, region, _, company, title, loc, posted_at, sal, url, created_at in psw_rows:
+        age, _ = format_relative_age(posted_at or "", created_at or "")
         lines.append(
-            f"| **{score}** | `{region}` | `{source}` | {company} | [{title}]({url}) | {loc} | {created_at[:10]} |"
+            f"| **{score}** | {age} | {sal or 'Unlisted'} | `{region}` | {company} | [{title}]({url}) | {loc} |"
         )
 
     with open(md_path, "w", encoding="utf-8") as f:
@@ -499,16 +637,20 @@ def export_markdown(conn: sqlite3.Connection, md_path: str = "JOBS.md"):
 def export_dashboard_json(conn: sqlite3.Connection, json_path: str = "jobs.json"):
     rows = conn.execute("""
         SELECT job_id, score, region, company, title, location, match_summary,
-               matched_skills, missing_gaps, red_flags, url, created_at, source, visa_status
+               matched_skills, missing_gaps, red_flags, url, created_at, source,
+               visa_status, posted_at, salary_min, salary_max, salary_text
         FROM seen_jobs
         WHERE score >= 50
           AND is_active = 1
+          AND (salary_max IS NULL OR salary_max >= ?)
           AND datetime(created_at) >= datetime('now', '-14 days')
-        ORDER BY score DESC, created_at DESC
-    """).fetchall()
+        ORDER BY score DESC, COALESCE(NULLIF(posted_at, ''), created_at) DESC
+    """, (MIN_TARGET_SALARY_GBP,)).fetchall()
 
-    formatted = [
-        {
+    formatted = []
+    for r in rows:
+        age_label, is_fresh = format_relative_age(r[14] or "", r[11] or "")
+        formatted.append({
             "id": r[0],
             "score": r[1],
             "region": normalize_region(r[5], r[2] or "Other"),
@@ -520,12 +662,16 @@ def export_dashboard_json(conn: sqlite3.Connection, json_path: str = "jobs.json"
             "missing_gaps": json.loads(r[8] or "[]"),
             "red_flags": json.loads(r[9] or "[]"),
             "url": r[10],
-            "date": r[11][:10] if r[11] else "",
+            "date": (r[14] or r[11] or "")[:10],
+            "posted_at": r[14] or r[11] or "",
+            "posted_ago": age_label,
+            "is_fresh": is_fresh,
+            "salary_min": r[15],
+            "salary_max": r[16],
+            "salary_text": r[17] or "",
             "source": r[12] or "ats",
             "visa_status": r[13] or "PSW_ONLY",
-        }
-        for r in rows
-    ]
+        })
 
     sponsored_list = [j for j in formatted if j["visa_status"] == "SPONSORED"]
     psw_list = [j for j in formatted if j["visa_status"] != "SPONSORED"]
@@ -539,7 +685,7 @@ def export_dashboard_json(conn: sqlite3.Connection, json_path: str = "jobs.json"
         },
         "sponsored_jobs": sponsored_list,
         "psw_only_jobs": psw_list,
-        "jobs": formatted,  # Kept for backwards compatibility with any existing frontend
+        "jobs": formatted,
     }
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
@@ -564,9 +710,7 @@ async def run_pipeline():
             jobspy_task,
         )
         ats_jobs = [job for company_jobs in ats_results for job in company_jobs]
-        print(f"[ATS] Fetched {len(ats_jobs)} total jobs across {len(targets)} companies.")
 
-        # Deduplicate across JobSpy + ATS by normalized (company, title)
         deduped: list[JobPosting] = []
         seen_keys: set[tuple[str, str]] = set()
         for job in ats_jobs + jobspy_jobs:
@@ -576,7 +720,6 @@ async def run_pipeline():
             seen_keys.add(key)
             deduped.append(job)
 
-        # Mark closed ATS roles inactive
         live_ats_ids = {j.id for j in ats_jobs}
         if live_ats_ids:
             db_ats_ids = {
@@ -593,28 +736,23 @@ async def run_pipeline():
                 )
                 conn.commit()
 
-        # Partition by UKVI Sponsorship & Security Clearance BEFORE scoring
         sponsored_jobs, psw_only_jobs, blocked_jobs = await partition_jobs_by_sponsorship(
             client, deduped
         )
-        print(
-            f"[SPONSOR FILTER] Sponsored: {len(sponsored_jobs)} | "
-            f"PSW-Only: {len(psw_only_jobs)} | Blocked: {len(blocked_jobs)}"
-        )
-
         for blocked_job in blocked_jobs:
             mark_filtered_out(conn, blocked_job, "security_clearance_required")
 
-        # Prioritize Sponsored roles first in the scoring queue
         prioritized_jobs = sponsored_jobs + psw_only_jobs
-
-        new_sponsored_matches = 0
-        new_psw_matches = 0
         scored_this_run = 0
 
         for job in prioritized_jobs:
             if not passes_title_filter(job.title):
-                mark_filtered_out(conn, job, "title_excluded")
+                mark_filtered_out(conn, job, "title_excluded_senior_or_irrelevant")
+                continue
+
+            # Skip if explicit salary is below £38,000/yr
+            if job.salary_max and job.salary_max < MIN_TARGET_SALARY_GBP:
+                mark_filtered_out(conn, job, f"salary_below_{MIN_TARGET_SALARY_GBP}")
                 continue
 
             if not needs_scoring(conn, job.id):
@@ -629,36 +767,27 @@ async def run_pipeline():
 
             try:
                 eval_res = await score_job(groq_client, cv_text, job)
+                # Drop if LLM detected an annual GBP salary cap under £38,000
+                if eval_res.salary_max_gbp and eval_res.salary_max_gbp < MIN_TARGET_SALARY_GBP:
+                    mark_filtered_out(conn, job, f"llm_salary_below_{MIN_TARGET_SALARY_GBP}")
+                    continue
+
                 save_job_eval(conn, job, eval_res)
                 scored_this_run += 1
 
                 if eval_res.score >= ALERT_THRESHOLD:
-                    if job.visa_status == "SPONSORED":
-                        new_sponsored_matches += 1
-                    else:
-                        new_psw_matches += 1
-                    print(
-                        f"[MATCH {eval_res.score}] [{job.visa_status}] [{eval_res.region}] "
-                        f"({job.source}) {job.company} — {job.title}"
-                    )
                     await send_telegram_alert(client, tg_token, tg_chat_id, job, eval_res)
 
                 await asyncio.sleep(0.45)
             except Exception as e:
                 print(f"[WARN] Scoring failed for {job.company} - {job.title}: {e}")
                 if "429" in str(e) or "rate_limit" in str(e).lower():
-                    print("[STOP] Rate limit reached — halting scoring until next run.")
                     break
 
         conn.commit()
         export_markdown(conn)
         export_dashboard_json(conn)
-        print(
-            f"Run complete. Scored: {scored_this_run}/{MAX_SCORES_PER_RUN} | "
-            f"Clearance blocked: {len(blocked_jobs)} | "
-            f"75+ Alerts -> Sponsored: {new_sponsored_matches}, PSW-Only: {new_psw_matches} "
-            f"(first_run={is_first_run})."
-        )
+        print(f"Run complete. Scored: {scored_this_run}/{MAX_SCORES_PER_RUN}.")
 
 
 if __name__ == "__main__":
