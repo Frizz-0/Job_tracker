@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
-import pandas as pd
 import yaml
 from groq import AsyncGroq
 from jobspy import scrape_jobs
 from pydantic import BaseModel
+
+from sponsor_filter import partition_jobs_by_sponsorship
 
 try:
     from pypdf import PdfReader
@@ -48,6 +49,7 @@ class JobPosting(BaseModel):
     location: str
     url: str
     description: str
+    visa_status: Literal["SPONSORED", "PSW_ONLY", "BLOCKED"] = "PSW_ONLY"
 
 
 class JobEvaluation(BaseModel):
@@ -62,9 +64,9 @@ class JobEvaluation(BaseModel):
 FALLBACK_CV = """
 Bharath Reddy Mohan — Belfast, UK (Open to UK hybrid/relocation & Global/Remote).
 Education: MSc Artificial Intelligence, Ulster University (Jan 2026 – May 2027).
-Experience: 6 years technical experience (3D pipelines, Unity, procedural 3D environments, shaders, synthetic datasets, pipeline automation).
-Stack: Python 3.12, PyTorch, NumPy, Scikit-learn, OpenCV, ONNX/WASM edge inference, Grad-CAM XAI, LangGraph, LangChain, FastAPI, Docker, PostgreSQL, AWS (EC2, Lambda, DynamoDB, RDS).
-Projects: Cutis Derm AI (multi-spectral skin lesion VLM/XAI diagnostic app), Multi-Robot Hospital Hazard Detection (ROS & Gazebo Bug2 state machine), LedgerVi (LangGraph multi-agent auditing), OASIS Alzheimer's MRI research.
+Experience: 6 years technical experience (production pipelines, Python automation, team leadership, synthetic datasets, simulation environments).
+Stack: Python 3.12, PyTorch, NumPy, Scikit-learn, OpenCV, ONNX/WASM edge inference, Grad-CAM XAI, LangGraph, LangChain, ChromaDB, FastAPI, Docker, PostgreSQL, Supabase, AWS (EC2, Lambda, DynamoDB, RDS), Azure.
+Projects: Cutis Derm AI (multi-spectral skin lesion VLM/XAI diagnostic app), Multi-Robot Hospital Hazard Detection (ROS & Gazebo Bug2 state machine), LedgerVi (LangGraph multi-agent compliance auditing with OWL/SHACL), OASIS Alzheimer's MRI research.
 """
 
 
@@ -95,6 +97,7 @@ def init_db(db_path: str = DB_PATH) -> tuple[sqlite3.Connection, bool]:
             title TEXT,
             location TEXT DEFAULT 'Unknown',
             region TEXT DEFAULT 'UK',
+            visa_status TEXT DEFAULT 'PSW_ONLY',
             score INTEGER,
             uk_ok INTEGER DEFAULT 1,
             match_summary TEXT DEFAULT '',
@@ -111,6 +114,7 @@ def init_db(db_path: str = DB_PATH) -> tuple[sqlite3.Connection, bool]:
         "source": "TEXT DEFAULT 'ats'",
         "location": "TEXT DEFAULT 'Unknown'",
         "region": "TEXT DEFAULT 'UK'",
+        "visa_status": "TEXT DEFAULT 'PSW_ONLY'",
         "match_summary": "TEXT DEFAULT ''",
         "matched_skills": "TEXT DEFAULT '[]'",
         "missing_gaps": "TEXT DEFAULT '[]'",
@@ -136,15 +140,6 @@ TITLE_EXCLUDE = re.compile(
     re.IGNORECASE,
 )
 
-# Deterministic UK Security Clearance filter (SC, DV, BPSS, NATO, Eyes Only, British Citizen only)
-CLEARANCE_EXCLUDE = re.compile(
-    r"(\bsc\s*clearance\b|\bdv\s*clearance\b|\bdeveloped vetting\b|\bsecurity\s+cleared\b|"
-    r"\bsecurity\s+clearance\b|\beligible\s+for\s+(uk\s+)?security\s+clearance\b|"
-    r"\bmust\s+hold\s+(active\s+)?(sc|dv)\b|\bsole\s+uk\s+national\b|\bbritish\s+citizenship\s+required\b|"
-    r"\bmod\s+clearance\b|\bnato\s+secret\b|\buk\s+eyes\s+only\b)",
-    re.IGNORECASE,
-)
-
 US_LOC_RE = re.compile(
     r"\b(united states|usa|u\.s\.|california|san francisco|mountain view|palo alto|sunnyvale|"
     r"menlo park|new york|nyc|seattle|austin|boston|chicago|los angeles|texas|massachusetts|"
@@ -160,11 +155,6 @@ UK_LOC_RE = re.compile(
 
 def passes_title_filter(title: str) -> bool:
     return bool(TITLE_INCLUDE.search(title)) and not bool(TITLE_EXCLUDE.search(title))
-
-
-def requires_security_clearance(job: JobPosting) -> bool:
-    blob = f"{job.title}\n{job.description}"
-    return bool(CLEARANCE_EXCLUDE.search(blob))
 
 
 def normalize_region(location: str, llm_region: str) -> str:
@@ -325,13 +315,14 @@ def save_job_eval(conn: sqlite3.Connection, job: JobPosting, eval_res: JobEvalua
     uk_ok = 1 if true_region in ("UK", "Remote") else 0
     conn.execute("""
         INSERT INTO seen_jobs (
-            job_id, source, company, title, location, region, score, uk_ok,
+            job_id, source, company, title, location, region, visa_status, score, uk_ok,
             match_summary, matched_skills, missing_gaps, red_flags, is_active, url
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
         ON CONFLICT(job_id) DO UPDATE SET
             source=excluded.source,
             location=excluded.location,
             region=excluded.region,
+            visa_status=excluded.visa_status,
             score=excluded.score,
             uk_ok=excluded.uk_ok,
             match_summary=excluded.match_summary,
@@ -342,7 +333,7 @@ def save_job_eval(conn: sqlite3.Connection, job: JobPosting, eval_res: JobEvalua
             url=excluded.url
     """, (
         job.id, job.source, job.company, job.title, job.location, true_region,
-        eval_res.score, uk_ok, eval_res.match_summary,
+        job.visa_status, eval_res.score, uk_ok, eval_res.match_summary,
         json.dumps(eval_res.matched_skills),
         json.dumps(eval_res.missing_gaps),
         json.dumps(eval_res.red_flags),
@@ -353,9 +344,11 @@ def save_job_eval(conn: sqlite3.Connection, job: JobPosting, eval_res: JobEvalua
 
 def mark_filtered_out(conn: sqlite3.Connection, job: JobPosting, reason: str = ""):
     conn.execute("""
-        INSERT OR IGNORE INTO seen_jobs (job_id, source, company, title, location, score, match_summary, is_active, url)
-        VALUES (?, ?, ?, ?, ?, 0, ?, 1, ?)
-    """, (job.id, job.source, job.company, job.title, job.location, reason, job.url))
+        INSERT OR IGNORE INTO seen_jobs (
+            job_id, source, company, title, location, visa_status, score, match_summary, is_active, url
+        )
+        VALUES (?, ?, ?, ?, ?, ?, 0, ?, 1, ?)
+    """, (job.id, job.source, job.company, job.title, job.location, job.visa_status, reason, job.url))
     conn.commit()
 
 
@@ -384,6 +377,7 @@ Scoring rubric:
 Candidate CV:
 {cv_text}
 
+UKVI Sponsor Status: {job.visa_status}
 Source: {job.source}
 Job Title: {job.title}
 Company: {job.company}
@@ -422,6 +416,11 @@ async def send_telegram_alert(
         return
 
     true_region = normalize_region(job.location, eval_res.region)
+    visa_badge = (
+        "🟢 <b>UKVI A-RATED SPONSOR</b>"
+        if job.visa_status == "SPONSORED"
+        else "🟡 <b>PSW / GRADUATE VISA ONLY</b>"
+    )
     skills = _escape_html(", ".join(eval_res.matched_skills[:4]) or "Core AI/CV Stack")
     gaps = _escape_html(", ".join(eval_res.missing_gaps[:2]) or "None")
     flags = _escape_html(", ".join(eval_res.red_flags) or "None")
@@ -432,6 +431,7 @@ async def send_telegram_alert(
     source = _escape_html(job.source.upper())
 
     text = (
+        f"{visa_badge}\n"
         f"🎯 <b>[{eval_res.score}/100] {company} — {title}</b>\n"
         f"📍 <code>{location}</code> ({true_region}) · 🔎 <i>{source}</i>\n\n"
         f"✅ <b>Matched:</b> {skills}\n"
@@ -453,27 +453,41 @@ async def send_telegram_alert(
     if resp.status_code != 200:
         print(f"[TELEGRAM ERROR] HTTP {resp.status_code}: {resp.text}")
     else:
-        print(f"[TELEGRAM SENT] [{eval_res.score}] {job.company} — {job.title}")
+        print(f"[TELEGRAM SENT] [{job.visa_status}] [{eval_res.score}] {job.company} — {job.title}")
     await asyncio.sleep(0.6)
 
 
-# --- Markdown & Dashboard JSON Exports ---
+# --- Separated Markdown & Dashboard JSON Exports ---
 def export_markdown(conn: sqlite3.Connection, md_path: str = "JOBS.md"):
     rows = conn.execute("""
-        SELECT score, region, source, company, title, location, url, created_at
+        SELECT visa_status, score, region, source, company, title, location, url, created_at
         FROM seen_jobs
         WHERE score >= 65 AND is_active = 1
         ORDER BY score DESC, created_at DESC
     """).fetchall()
 
+    sponsored_rows = [r for r in rows if r[0] == "SPONSORED"]
+    psw_rows = [r for r in rows if r[0] != "SPONSORED"]
+
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     lines = [
         "# CV & AI Engineering Job Radar",
-        f"*Last updated: {now} | Showing {len(rows)} active matches (Score ≥ 65)*\n",
+        f"*Last updated: {now} | Sponsored: {len(sponsored_rows)} | PSW/Grad Visa: {len(psw_rows)} (Score ≥ 65)*\n",
+        "## 🟢 Priority 1: UKVI A-Rated Skilled Worker Sponsors",
         "| Score | Region | Source | Company | Role | Location | First Seen |",
         "| :---: | :---: | :---: | :--- | :--- | :--- | :--- |",
     ]
-    for score, region, source, company, title, loc, url, created_at in rows:
+    for _, score, region, source, company, title, loc, url, created_at in sponsored_rows:
+        lines.append(
+            f"| **{score}** | `{region}` | `{source}` | {company} | [{title}]({url}) | {loc} | {created_at[:10]} |"
+        )
+
+    lines.extend([
+        "\n## 🟡 Priority 2: PSW / Graduate Route Eligible (Non-Register)",
+        "| Score | Region | Source | Company | Role | Location | First Seen |",
+        "| :---: | :---: | :---: | :--- | :--- | :--- | :--- |",
+    ])
+    for _, score, region, source, company, title, loc, url, created_at in psw_rows:
         lines.append(
             f"| **{score}** | `{region}` | `{source}` | {company} | [{title}]({url}) | {loc} | {created_at[:10]} |"
         )
@@ -485,7 +499,7 @@ def export_markdown(conn: sqlite3.Connection, md_path: str = "JOBS.md"):
 def export_dashboard_json(conn: sqlite3.Connection, json_path: str = "jobs.json"):
     rows = conn.execute("""
         SELECT job_id, score, region, company, title, location, match_summary,
-               matched_skills, missing_gaps, red_flags, url, created_at, source
+               matched_skills, missing_gaps, red_flags, url, created_at, source, visa_status
         FROM seen_jobs
         WHERE score >= 50
           AND is_active = 1
@@ -493,26 +507,39 @@ def export_dashboard_json(conn: sqlite3.Connection, json_path: str = "jobs.json"
         ORDER BY score DESC, created_at DESC
     """).fetchall()
 
+    formatted = [
+        {
+            "id": r[0],
+            "score": r[1],
+            "region": normalize_region(r[5], r[2] or "Other"),
+            "company": r[3],
+            "title": r[4],
+            "location": r[5] or "Unknown",
+            "summary": r[6] or "",
+            "matched_skills": json.loads(r[7] or "[]"),
+            "missing_gaps": json.loads(r[8] or "[]"),
+            "red_flags": json.loads(r[9] or "[]"),
+            "url": r[10],
+            "date": r[11][:10] if r[11] else "",
+            "source": r[12] or "ats",
+            "visa_status": r[13] or "PSW_ONLY",
+        }
+        for r in rows
+    ]
+
+    sponsored_list = [j for j in formatted if j["visa_status"] == "SPONSORED"]
+    psw_list = [j for j in formatted if j["visa_status"] != "SPONSORED"]
+
     payload = {
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        "jobs": [
-            {
-                "id": r[0],
-                "score": r[1],
-                "region": normalize_region(r[5], r[2] or "Other"),
-                "company": r[3],
-                "title": r[4],
-                "location": r[5] or "Unknown",
-                "summary": r[6] or "",
-                "matched_skills": json.loads(r[7] or "[]"),
-                "missing_gaps": json.loads(r[8] or "[]"),
-                "red_flags": json.loads(r[9] or "[]"),
-                "url": r[10],
-                "date": r[11][:10] if r[11] else "",
-                "source": r[12] or "ats",
-            }
-            for r in rows
-        ],
+        "counts": {
+            "sponsored": len(sponsored_list),
+            "psw_only": len(psw_list),
+            "total": len(formatted),
+        },
+        "sponsored_jobs": sponsored_list,
+        "psw_only_jobs": psw_list,
+        "jobs": formatted,  # Kept for backwards compatibility with any existing frontend
     }
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
@@ -529,7 +556,6 @@ async def run_pipeline():
     with open("companies.yaml", "r", encoding="utf-8") as f:
         targets = [CompanyTarget(**c) for c in yaml.safe_load(f)]
 
-    # Run synchronous JobSpy scraper in worker thread alongside async ATS JSON calls
     jobspy_task = asyncio.to_thread(fetch_jobspy_jobs)
 
     async with httpx.AsyncClient(timeout=15.0) as client:
@@ -550,13 +576,13 @@ async def run_pipeline():
             seen_keys.add(key)
             deduped.append(job)
 
-        # Mark closed ATS roles inactive (keep JobSpy roles active within their 14-day window)
+        # Mark closed ATS roles inactive
         live_ats_ids = {j.id for j in ats_jobs}
         if live_ats_ids:
             db_ats_ids = {
                 r[0]
                 for r in conn.execute(
-                    "SELECT job_id FROM seen_jobs WHERE is_active = 1 AND source != 'indeed' AND source != 'linkedin' AND source != 'glassdoor'"
+                    "SELECT job_id FROM seen_jobs WHERE is_active = 1 AND source NOT IN ('indeed', 'linkedin', 'glassdoor')"
                 ).fetchall()
             }
             closed_ids = db_ats_ids - live_ats_ids
@@ -567,22 +593,35 @@ async def run_pipeline():
                 )
                 conn.commit()
 
-        new_matches = 0
-        scored_this_run = 0
-        clearance_skipped = 0
+        # Partition by UKVI Sponsorship & Security Clearance BEFORE scoring
+        sponsored_jobs, psw_only_jobs, blocked_jobs = await partition_jobs_by_sponsorship(
+            client, deduped
+        )
+        print(
+            f"[SPONSOR FILTER] Sponsored: {len(sponsored_jobs)} | "
+            f"PSW-Only: {len(psw_only_jobs)} | Blocked: {len(blocked_jobs)}"
+        )
 
-        for job in deduped:
+        for blocked_job in blocked_jobs:
+            mark_filtered_out(conn, blocked_job, "security_clearance_required")
+
+        # Prioritize Sponsored roles first in the scoring queue
+        prioritized_jobs = sponsored_jobs + psw_only_jobs
+
+        new_sponsored_matches = 0
+        new_psw_matches = 0
+        scored_this_run = 0
+
+        for job in prioritized_jobs:
             if not passes_title_filter(job.title):
                 mark_filtered_out(conn, job, "title_excluded")
                 continue
 
-            if requires_security_clearance(job):
-                clearance_skipped += 1
-                mark_filtered_out(conn, job, "security_clearance_required")
-                continue
-
             if not needs_scoring(conn, job.id):
-                conn.execute("UPDATE seen_jobs SET is_active = 1 WHERE job_id = ?", (job.id,))
+                conn.execute(
+                    "UPDATE seen_jobs SET is_active = 1, visa_status = ? WHERE job_id = ?",
+                    (job.visa_status, job.id),
+                )
                 continue
 
             if scored_this_run >= MAX_SCORES_PER_RUN:
@@ -594,8 +633,14 @@ async def run_pipeline():
                 scored_this_run += 1
 
                 if eval_res.score >= ALERT_THRESHOLD:
-                    new_matches += 1
-                    print(f"[MATCH {eval_res.score}] [{eval_res.region}] ({job.source}) {job.company} — {job.title}")
+                    if job.visa_status == "SPONSORED":
+                        new_sponsored_matches += 1
+                    else:
+                        new_psw_matches += 1
+                    print(
+                        f"[MATCH {eval_res.score}] [{job.visa_status}] [{eval_res.region}] "
+                        f"({job.source}) {job.company} — {job.title}"
+                    )
                     await send_telegram_alert(client, tg_token, tg_chat_id, job, eval_res)
 
                 await asyncio.sleep(0.45)
@@ -610,7 +655,9 @@ async def run_pipeline():
         export_dashboard_json(conn)
         print(
             f"Run complete. Scored: {scored_this_run}/{MAX_SCORES_PER_RUN} | "
-            f"Clearance skipped: {clearance_skipped} | 75+ Matches pushed: {new_matches} (first_run={is_first_run})."
+            f"Clearance blocked: {len(blocked_jobs)} | "
+            f"75+ Alerts -> Sponsored: {new_sponsored_matches}, PSW-Only: {new_psw_matches} "
+            f"(first_run={is_first_run})."
         )
 
 
